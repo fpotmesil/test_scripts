@@ -6,6 +6,8 @@ them to a plain text file.
 The input is decompressed in chunks and written line by line, so memory use stays
 constant no matter how large the archive is.
 
+Requires Python 3.8 or newer (developed and tested against 3.11).
+
 Quick start
 -----------
     python3 slice_compressed.py <compressed-file> <start-line> <lines> <output-file>
@@ -26,18 +28,19 @@ import sys
 import tarfile
 import time
 import zipfile
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from itertools import islice
-from pathlib import Path
-from typing import Callable, Iterator, Optional
+from pathlib import Path, PurePosixPath
+from typing import Callable, Iterator, Optional, Tuple, TypeVar
 
 # --------------------------------------------------------------------------- #
 # Constants
 # --------------------------------------------------------------------------- #
 
 PROGRAM = "slice_compressed.py"
-VERSION = "1.0.0"
+VERSION = "2.0.0"
+MIN_PYTHON = (3, 8)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -46,7 +49,7 @@ EXIT_INTERRUPTED = 130
 
 LOG = logging.getLogger(PROGRAM)
 
-HEADER_PROBE = 512          # bytes read to identify the container (tar header @257)
+HEADER_PROBE = 512          # bytes read to identify the container (tar header @ 257)
 CHUNK_SIZE = 64 * 1024      # decompression read chunk size
 PROGRESS_INTERVAL = 50_000  # log a progress line this often
 
@@ -58,15 +61,15 @@ TAR_USTAR_OFFSET = 257
 TAR_USTAR_MARKER = b"ustar"
 
 #: Registry of single-stream decompressors. Each entry is (name, magic, opener)
-#: where `opener(path)` returns a binary, chunk-readable file-like object.
+#: where `opener(path)` returns a binary, chunk-readable, context-managed object.
 #: Add a row here to teach the script about another format.
-_COMPRESSED_OPENERS: tuple[tuple[str, bytes, Callable[[Path], object]], ...] = (
+_COMPRESSED_OPENERS: Tuple[Tuple[str, bytes, Callable[[Path], object]], ...] = (
     ("gzip", GZIP_MAGIC, gzip.open),        # .gz / .gzip
     ("bzip2", BZ2_MAGIC, bz2.open),         # .bz2
     ("xz", XZ_MAGIC, lzma.open),            # .xz / .lzma / .tlz
 )
 
-OPENERS: dict[str, Callable[[Path], object]] = {n: f for n, _, f in _COMPRESSED_OPENERS}
+OPENERS: dict = {name: fn for name, _, fn in _COMPRESSED_OPENERS}
 
 FORMAT_LABELS = {
     "gzip": "gzip compressed",
@@ -76,6 +79,8 @@ FORMAT_LABELS = {
     "tar": "TAR archive",
     "plain": "uncompressed text",
 }
+
+T = TypeVar("T")           # PEP 695 inline generics (`def f[T]()`) need Python 3.12
 
 DESCRIPTION = (
     f"{PROGRAM} {VERSION} - copy a range of lines from a compressed file into a\n"
@@ -112,12 +117,12 @@ ARGUMENTS (positional - supply all four together, or none at all)
 
 FLAGS
   -m, --member NAME     Member to read inside a ZIP/TAR archive.
-  -e, --encoding NAME   Text encoding of the input and output (default: utf-8).
-      --errors POLICY   Decoding policy: strict | replace | ignore.
+  -e, --encoding NAME   Text encoding used for input and output (default: utf-8).
+      --errors POLICY   Decoding policy for input: strict | replace | ignore.
   -f, --force           Overwrite OUTPUT_FILE if it already exists.
   -v, --verbose         Repeat for more diagnostics (-vv for debug level).
   -q, --quiet           Errors only.
-  -h, --help            Show this help (the word 'help' works too).
+  -h, --help            Show this help (the bare word 'help' works too).
 
 EXAMPLES
   # Copy lines 100-149 of a gzipped log into report.txt
@@ -142,6 +147,8 @@ NOTES
     requires decompressing everything that precedes line N.
   * Input lines terminated by \\r\\n, \\r or \\n are all accepted and rewritten with
     Unix (\\n) endings; a missing final newline is added to the output.
+  * --errors governs input decoding only.  Characters that cannot be encoded for
+    the chosen output encoding are written as '?' rather than aborting the run.
   * Exit codes: 0 success, 1 run-time error, 2 argument/validation error,
     130 interrupted by the user (Ctrl-C / Ctrl-D).
 """
@@ -183,8 +190,11 @@ class Cancelled(SliceError):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Create the command line parser (all values stay raw strings so that the
-    exact same validators are used for both command line and prompted mode)."""
+    """Create the command line parser.
+
+    All positional values are kept as raw strings so that the very same
+    validators are used for command line mode and prompted mode.
+    """
     parser = argparse.ArgumentParser(
         prog=PROGRAM,
         description=DESCRIPTION,
@@ -203,10 +213,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-m", "--member", metavar="NAME", default=None,
                         help="member to read inside a ZIP/TAR archive (default: first file)")
     parser.add_argument("-e", "--encoding", metavar="NAME", default="utf-8",
-                        help="text encoding of input and output (default: utf-8)")
+                        help="text encoding for input and output (default: utf-8)")
     parser.add_argument("--errors", choices=("strict", "replace", "ignore"),
                         default="replace",
-                        help="how to handle undecodable bytes (default: replace)")
+                        help="how to handle undecodable input bytes (default: replace)")
     parser.add_argument("-f", "--force", action="store_true",
                         help="overwrite OUTPUT_FILE if it already exists")
     parser.add_argument("-v", "--verbose", action="count", default=0,
@@ -222,7 +232,7 @@ def print_detailed_help(parser: argparse.ArgumentParser) -> None:
     print(parser.format_help().rstrip())
 
 
-def help_requested(argv: list[str]) -> bool:
+def help_requested(argv: list) -> bool:
     """True when the user asked for help by word ('help'), not by flag."""
     return any(token.casefold() in {"help", "?"} for token in argv if not token.startswith("-"))
 
@@ -250,9 +260,11 @@ def parse_start_line(raw: Optional[str]) -> int:
     try:
         value = int(text, 10)
     except ValueError:
-        raise ValidationError(f"'{text}' is not a valid line number; expected an integer such as 1 or 250") from None
+        raise ValidationError(
+            f"'{text}' is not a valid line number; expected an integer such as 1 or 250") from None
     if value < 1:
-        raise ValidationError("the starting line number must be 1 or greater (counting starts at the first line)")
+        raise ValidationError(
+            "the starting line number must be 1 or greater (counting starts at the first line)")
     return value
 
 
@@ -266,7 +278,8 @@ def parse_line_count(raw: Optional[str]) -> Optional[int]:
     try:
         value = int(text, 10)
     except ValueError:
-        raise ValidationError(f"'{text}' is not a valid line count; expected a positive integer or 'all'") from None
+        raise ValidationError(
+            f"'{text}' is not a valid line count; expected a positive integer or 'all'") from None
     if value < 1:
         raise ValidationError("the line count must be a positive integer, or the word 'all'")
     return value
@@ -280,7 +293,9 @@ def validate_encoding(raw: Optional[str]) -> str:
     try:
         return codecs.lookup(text).name
     except LookupError:
-        raise ValidationError(f"'{text}' is not a known encoding; see `python3 -c \"import encodings\"` or use utf-8") from None
+        raise ValidationError(
+            f"'{text}' is not a known encoding; use a name from the 'encodings' package, "
+            f"or utf-8") from None
 
 
 def validate_source_path(raw: Optional[str], encoding: str = "utf-8") -> Path:
@@ -301,13 +316,15 @@ def validate_output_path(raw: Optional[str], *, force: bool = False,
     """Validate the output path, creating missing parent directories."""
     path = clean_path_argument(raw, "the path of the output text file is required")
     if source is not None and is_same_file(path, source):
-        raise ValidationError(f"the output file must differ from the input file ('{path}')")
+        raise ValidationError(
+            f"the output file must differ from the input file ('{path}')")
 
     parent = path.parent if str(path.parent) else Path(".")
     try:
         parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise ValidationError(f"cannot create the output directory '{parent}': {exc.strerror or exc}") from None
+        raise ValidationError(
+            f"cannot create the output directory '{parent}': {exc.strerror or exc}") from None
     if not os.access(parent, os.W_OK):
         raise ValidationError(f"the output directory is not writable: {parent}")
 
@@ -325,7 +342,8 @@ def is_same_file(left: Path, right: Path) -> bool:
     try:
         return os.path.samefile(left, right)
     except OSError:
-        return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(os.path.abspath(str(right)))
+        norm = os.path.normcase
+        return norm(os.path.abspath(str(left))) == norm(os.path.abspath(str(right)))
 
 
 # --------------------------------------------------------------------------- #
@@ -341,8 +359,8 @@ def read_line(prompt: str) -> str:
         raise Cancelled(f"cancelled at the prompt '{prompt.strip()}'") from None
 
 
-def prompt_validating[T](prompt: str, validate: Callable[[str], T]) -> T:
-    """Ask `prompt` until `validate` accepts the answer. Generic over T."""
+def prompt_validating(prompt: str, validate: Callable[[str], T]) -> T:
+    """Ask `prompt` until `validate` accepts the answer."""
     while True:
         raw = read_line(prompt + ": ")
         try:
@@ -350,11 +368,9 @@ def prompt_validating[T](prompt: str, validate: Callable[[str], T]) -> T:
         except ValidationError as exc:
             print(f"  ! {exc}\n", file=sys.stderr)
             continue
-        if isinstance(value, str):
-            value = value.strip() or None  # allow Enter to accept defaults for strings
-            if value is None:
-                print("  ! a value is required\n", file=sys.stderr)
-                continue
+        if isinstance(value, str) and not value.strip():
+            print("  ! a value is required\n", file=sys.stderr)
+            continue
         return value
 
 
@@ -375,13 +391,24 @@ def prompt_output_path(source: Path, force: bool) -> Path:
             print(f"  ! {exc}\n", file=sys.stderr)
 
 
+def describe_source(request: "Request") -> str:
+    """Best-effort human description of the container for the confirmation prompt."""
+    try:
+        info = detect_format(request.source, encoding=request.encoding)
+        return f"{request.source} ({info.label})"
+    except SliceError as exc:
+        LOG.debug("source container not verified during confirmation: %s", exc)
+        return f"{request.source} (container not verified)"
+
+
 def confirm_plan(request: "Request") -> bool:
     """Show what will happen and ask for final confirmation."""
     count = "end of file" if request.line_count is None else f"{request.line_count} line(s)"
+    member = f", member '{request.member}'" if request.member else ""
     print("\nPlan:")
-    print(f"  read   : {request.source} ({FORMAT_LABELS.get('?', '')}".rstrip() + ")")
+    print(f"  read   : {describe_source(request)}{member}")
     print(f"  lines  : from line {request.start_line}, {count}")
-    print(f"  write  : {request.output}\n")
+    print(f"  write  : {request.output} (encoding {request.encoding})\n")
     answer = read_line("Proceed? [Y/n]: ").strip().casefold()
     return answer in {"", "y", "yes"}
 
@@ -395,8 +422,8 @@ def confirm_plan(request: "Request") -> bool:
 class SourceInfo:
     """What was found at the top of a file."""
 
-    kind: str                    # gzip | bzip2 | xz | zip | tar | plain
-    label: str                   # human readable description
+    kind: str                     # gzip | bzip2 | xz | zip | tar | plain
+    label: str                    # human readable description
     member: Optional[str] = None  # archive member actually read, if any
 
 
@@ -408,11 +435,13 @@ def read_header(path: Path, size: int = HEADER_PROBE) -> bytes:
 
 def is_tar_header(data: bytes) -> bool:
     """Detect the 'ustar' magic field of a POSIX tar header."""
-    return len(data) >= TAR_USTAR_OFFSET + 5 and data[TAR_USTAR_OFFSET:TAR_USTAR_OFFSET + 5] == TAR_USTAR_MARKER
+    end = TAR_USTAR_OFFSET + len(TAR_USTAR_MARKER)
+    return len(data) >= end and data[TAR_USTAR_OFFSET:end] == TAR_USTAR_MARKER
 
 
-def peek_decompressed(opener: Callable[[Path], object], path: Path, size: int = HEADER_PROBE) -> bytes:
-    """Best-effort decompression of the head of a file (used to see through .tar.gz)."""
+def peek_decompressed(opener: Callable[[Path], object], path: Path,
+                      size: int = HEADER_PROBE) -> bytes:
+    """Best-effort decompression of the head of a file (sees through .tar.gz)."""
     try:
         with opener(path) as handle:
             return handle.read(size)
@@ -460,10 +489,29 @@ def detect_format(path: Path, *, encoding: str = "utf-8") -> SourceInfo:
     return SourceInfo("plain", FORMAT_LABELS["plain"])
 
 
-def select_member(available: list[str], requested: Optional[str], path: Path, kind_label: str) -> str:
+def close_quietly(stream: object) -> None:
+    """Close a stream if possible, ignoring failures (works for every stream type used)."""
+    try:
+        stream.close()  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        pass
+
+
+def normalise_member(name: str) -> str:
+    """Strip leading '/' and './' so members can be named several ways."""
+    text = (name or "").strip()
+    while text.startswith("./"):
+        text = text[2:]
+    if text.startswith("/"):
+        text = text[1:]
+    return text
+
+
+def select_member(available: list, requested: Optional[str], path: Path, kind_label: str) -> str:
     """Choose an archive member by name, or fall back to the first regular file."""
     if not available:
         raise SliceError(f"the {kind_label} '{path}' contains no regular files")
+
     if requested is None:
         chosen = available[0]
         if len(available) > 1:
@@ -471,64 +519,88 @@ def select_member(available: list[str], requested: Optional[str], path: Path, ki
                         kind_label, len(available), chosen)
         return chosen
 
-    wanted = requested.strip().strip("/")
-    for name in available:
-        if name == requested or name.lstrip("./") == wanted.lstrip("./") or Path(name).name == wanted:
+    wanted = normalise_member(requested)
+    for name in available:                                    # pass 1: exact / normalised
+        if normalise_member(name) == wanted:
             return name
+
+    wanted_base = PurePosixPath(wanted).name                 # pass 2: basename, unambiguous only
+    matches = [n for n in available if PurePosixPath(normalise_member(n)).name == wanted_base]
+    if len(matches) == 1:
+        LOG.debug("member '%s' matched by basename as '%s'", requested, matches[0])
+        return matches[0]
+    if matches:
+        raise SliceError(f"'{requested}' is ambiguous inside the {kind_label} '{path}': "
+                         f"{', '.join(matches[:5])}")
+
     preview = ", ".join(available[:5]) + (", ..." if len(available) > 5 else "")
     raise SliceError(f"'{requested}' is not a member of the {kind_label} '{path}'. Members: {preview}")
 
 
-def open_binary_stream(path: Path, info: SourceInfo, requested_member: Optional[str]):
-    """Yield (binary stream, resolved SourceInfo) for the selected container."""
-    if info.kind == "zip":
-        try:
-            archive = zipfile.ZipFile(path)
-        except (zipfile.BadZipFile, OSError) as exc:
-            raise SliceError(f"cannot read ZIP archive '{path}': {exc}") from None
-        with archive:
+def _open_zip_archive(path: Path) -> zipfile.ZipFile:
+    try:
+        return zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise SliceError(f"cannot read ZIP archive '{path}': {exc}") from None
+
+
+def _open_tar_archive(path: Path) -> tarfile.TarFile:
+    try:
+        return tarfile.open(path, "r:*")                     # transparent outer compression
+    except (tarfile.TarError, OSError) as exc:
+        raise SliceError(f"cannot read TAR archive '{path}': {exc}") from None
+
+
+def open_binary_source(path: Path, info: SourceInfo, requested_member: Optional[str]):
+    """Open the container and return (binary chunk-readable stream, resolved info).
+
+    Ownership of the returned stream is transferred to the caller.  Anything opened
+    on the way to it (the archive itself) is closed if a later step fails.
+    """
+    stack = ExitStack()
+    try:
+        if info.kind == "zip":
+            archive = stack.enter_context(_open_zip_archive(path))
             names = [item.filename for item in archive.infolist() if not item.is_dir()]
             member = select_member(names, requested_member, path, FORMAT_LABELS["zip"])
-            with archive.open(member) as raw:
-                yield raw, replace(info, member=member)
-        return
+            raw = stack.enter_context(archive.open(member))
+            return raw, replace(info, member=member)
 
-    if info.kind == "tar":
-        try:
-            archive = tarfile.open(path, "r:*")
-        except (tarfile.TarError, OSError) as exc:
-            raise SliceError(f"cannot read TAR archive '{path}': {exc}") from None
-        with archive:
+        if info.kind == "tar":
+            archive = stack.enter_context(_open_tar_archive(path))
             names = [item.name for item in archive.getmembers() if item.isfile()]
             member = select_member(names, requested_member, path, FORMAT_LABELS["tar"])
             handle = archive.extractfile(member)
             if handle is None:
                 raise SliceError(f"member '{member}' of '{path}' could not be extracted")
-            with closing(handle):
-                yield handle, replace(info, member=member)
-        return
+            stack.enter_context(closing(handle))             # ExFileObject has close() only
+            return handle, replace(info, member=member)
 
-    if info.kind == "plain":
-        with path.open("rb") as raw:
-            yield raw, info
-        return
+        if info.kind == "plain":
+            raw = stack.enter_context(path.open("rb"))
+            return raw, info
 
-    opener = OPENERS[info.kind]
-    try:
-        with opener(path) as raw:
-            yield raw, info
-    except (EOFError, OSError) as exc:
-        raise SliceError(f"'{path}' could not be decompressed as {info.label}: {exc}") from None
+        opener = OPENERS[info.kind]
+        try:
+            raw = stack.enter_context(opener(path))
+        except (EOFError, OSError) as exc:
+            raise SliceError(
+                f"'{path}' could not be decompressed as {info.label}: {exc}") from None
+        return raw, info
+
+    except BaseException:
+        stack.close()
+        raise
 
 
 class ChunkTextLines:
     """Decode a binary stream in chunks and hand back lines incrementally.
 
     Works with any readable binary object (gzip, bz2, xz, ZipExtFile, tar member),
-    which is why no io.TextIOWrapper gymnastics are required.
+    which is why no io.TextIOWrapper compatibility layer is needed.
     """
 
-    def __init__(self, raw_stream, encoding: str = "utf-8", errors: str = "replace",
+    def __init__(self, raw_stream: object, encoding: str = "utf-8", errors: str = "replace",
                  chunk_size: int = CHUNK_SIZE) -> None:
         self._raw = raw_stream
         self._encoding = encoding
@@ -539,7 +611,7 @@ class ChunkTextLines:
         decoder = codecs.getincrementaldecoder(self._encoding)(errors=self._errors)
         pending = ""
         while True:
-            chunk = self._raw.read(self._chunk_size)
+            chunk = self._raw.read(self._chunk_size)        # type: ignore[attr-defined]
             if not chunk:
                 break
             pending += decoder.decode(chunk)
@@ -548,7 +620,7 @@ class ChunkTextLines:
                 pending = parts.pop()
                 for piece in parts:
                     yield normalise_line(piece)
-        remainder = pending + decoder.decode(b"", final=True)
+        remainder = pending + decoder.decode(b"", final=True)   # flush partial multi-byte chars
         if remainder:
             yield normalise_line(remainder)
 
@@ -560,19 +632,22 @@ def normalise_line(line: str) -> str:
     return line + "\n"
 
 
-from contextlib import contextmanager  # noqa: E402  (kept next to its user)
-
-
 @contextmanager
 def open_source(path: Path, *, encoding: str = "utf-8", errors: str = "replace",
                 member: Optional[str] = None):
-    """Open `path` and yield (line_iterator, SourceInfo), closing everything after."""
+    """Open `path` for incremental line reading.
+
+    Yields (line_iterator, SourceInfo).  All handles are closed deterministically,
+    even when the caller abandons iteration part way through.
+    """
     info = detect_format(path, encoding=encoding)
-    for raw_stream, resolved in open_binary_stream(path, info, member):
-        decoder = ChunkTextLines(raw_stream, encoding=encoding, errors=errors)
+    raw_stream, resolved = open_binary_source(path, info, member)
+    try:
         LOG.debug("opened %s as %s%s", path, resolved.label,
-                  f" (member {resolved.member})" if resolved.member else "")
-        yield iter(decoder), resolved
+                  f" (member '{resolved.member}')" if resolved.member else "")
+        yield iter(ChunkTextLines(raw_stream, encoding=encoding, errors=errors)), resolved
+    finally:
+        close_quietly(raw_stream)
 
 
 # --------------------------------------------------------------------------- #
@@ -580,7 +655,7 @@ def open_source(path: Path, *, encoding: str = "utf-8", errors: str = "replace",
 # --------------------------------------------------------------------------- #
 
 
-def slice_lines(lines: Iterator[str], start_line: int, count: Optional[int]) -> Iterator[tuple[int, str]]:
+def slice_lines(lines: Iterator[str], start_line: int, count: Optional[int]) -> Iterator[tuple]:
     """Yield (line_number, text) for the requested window; lines stay lazy."""
     skip = start_line - 1
     stop = None if count is None else skip + count
@@ -588,7 +663,7 @@ def slice_lines(lines: Iterator[str], start_line: int, count: Optional[int]) -> 
         yield number, text
 
 
-def write_lines(selected: Iterator[tuple[int, str]], output_path: Path, encoding: str) -> int:
+def write_lines(selected: Iterator[tuple], output_path: Path, encoding: str) -> int:
     """Write the selected lines to `output_path`, returning how many were written."""
     written = 0
     with output_path.open("w", encoding=encoding, errors="replace", newline="") as out:
@@ -636,15 +711,16 @@ def build_request(args: argparse.Namespace) -> Request:
     supplied = [args.source, args.start_line, args.line_count, args.output]
 
     if all(value is None for value in supplied):
-        return prompt_for_request(encoding=encoding, errors=args.errors, member=args.member, force=args.force)
+        return prompt_for_request(encoding=encoding, errors=args.errors,
+                                 member=args.member, force=args.force)
 
-    missing = [name for name, value in zip(
-        ("COMPRESSED_FILE", "START_LINE", "LINE_COUNT", "OUTPUT_FILE"), supplied) if value is None]
+    names = ("COMPRESSED_FILE", "START_LINE", "LINE_COUNT", "OUTPUT_FILE")
+    missing = [name for name, value in zip(names, supplied) if value is None]
     if missing:
         raise ValidationError(
             "when some arguments are given on the command line all four are required; "
-            "missing: " + ", ".join(missing) + f"\n       (Run '{PROGRAM}' with no arguments to be prompted instead.)"
-        )
+            f"missing: {', '.join(missing)}\n"
+            f"       (Run '{PROGRAM}' with no arguments to be prompted instead.)")
 
     source = validate_source_path(args.source, encoding=encoding)
     return Request(
@@ -666,7 +742,8 @@ def prompt_for_request(*, encoding: str, errors: str, member: Optional[str], for
     print("Press Ctrl-C or Ctrl-D at any prompt to cancel.\n")
 
     while True:
-        source = prompt_validating("Compressed file to read", lambda raw: validate_source_path(raw, encoding))
+        source = prompt_validating("Compressed file to read",
+                                   lambda raw: validate_source_path(raw, encoding))
         start_line = prompt_validating("Starting line number (1-based)", parse_start_line)
         line_count = prompt_validating("Number of lines to copy (integer or 'all')", parse_line_count)
         output = prompt_output_path(source, force=force)
@@ -689,7 +766,8 @@ def process(request: Request) -> RunReport:
         try:
             written = write_lines(selected, request.output, request.encoding)
         except OSError as exc:
-            raise SliceError(f"could not write '{request.output}': {exc.strerror or exc}") from None
+            raise SliceError(
+                f"could not write '{request.output}': {exc.strerror or exc}") from None
 
     if written == 0:
         LOG.warning("no lines copied - START_LINE (%d) is past the last line of '%s'",
@@ -727,13 +805,22 @@ def format_report(report: RunReport) -> str:
 
 def configure_logging(verbose: int, quiet: bool) -> None:
     """Map -v/-q onto a logging level."""
+    levels = (logging.ERROR, logging.WARNING, logging.INFO, logging.DEBUG)
     if quiet:
         level = logging.ERROR
     elif verbose <= 0:
         level = logging.WARNING
     else:
-        level = (logging.ERROR, logging.WARNING, logging.INFO, logging.DEBUG)[min(verbose + 1, 3)]
-    logging.basicConfig(level=level, format="%(levelname)s: %(message)s", stream=sys.stderr, force=True)
+        level = levels[min(verbose + 1, len(levels) - 1)]      # -v -> INFO, -vv -> DEBUG
+    logging.basicConfig(level=level, format="%(levelname)s: %(message)s",
+                        stream=sys.stderr, force=True)
+
+
+def check_interpreter() -> None:
+    """Warn (rather than fail obscurely) on an ancient interpreter."""
+    if sys.version_info < MIN_PYTHON:
+        print(f"{PROGRAM}: warning - Python {'.'.join(map(str, MIN_PYTHON))} or newer "
+              f"recommended; running on {sys.version.split()[0]}", file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- #
@@ -741,7 +828,7 @@ def configure_logging(verbose: int, quiet: bool) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
 
@@ -750,6 +837,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return EXIT_OK
 
     args = parser.parse_args(argv)                # bad flags -> exit 2 (argparse)
+    check_interpreter()
     configure_logging(args.verbose, args.quiet)
 
     request: Optional[Request] = None
@@ -764,7 +852,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Run '{PROGRAM} help' for a description of every argument.", file=sys.stderr)
         return exc.exit_code
     except SliceError as exc:
-        print(f"{PROGRAM}: error: {exc}", file=sys.stderr)
+        print(f"{PROGRAM}: {exc}", file=sys.stderr)
         return exc.exit_code
     except KeyboardInterrupt:
         target = request.output if request else "the output file"
@@ -778,3 +866,4 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
